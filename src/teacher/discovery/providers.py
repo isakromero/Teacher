@@ -10,7 +10,7 @@ next to the others' results: a failed provider is never left out quietly.
 The providers:
 
 - `WebSearchProvider` ("web"): one Claude call (the generation model) with Anthropic's
-  server-side web search tool (`web_search_20260209`, at most `max_searches` searches per call,
+  server-side web search tool (`web_search_20250305`, the basic one, at most `max_searches` searches per call,
   `max_uses`) and one client tool, `submit_sources` (strict schema), which the model calls once
   at the end with up to `max_results` sources: URL, title and a one-line reason each. Tool use
   is `auto` (the generation models reject forced tool use); a reply that ends without calling
@@ -29,6 +29,18 @@ The providers:
   apart within the process (arXiv asks for one every three seconds). A status other than 200,
   an error entry, a feed that is not valid Atom or an entry without an id or title is a
   `ProviderError`.
+
+- `ParallelProvider` ("parallel"): Parallel's Search API (`POST api.parallel.ai/v1/search`, key
+  in `x-api-key`) through an `httpx2.Client`-compatible client: one request per search with an
+  `objective` (the query as the prompts state it, asking for sources that teach) and up to
+  `PARALLEL_MAX_QUERIES` keyword queries (the topic and its first aliases), at most
+  `max_results` results. A result is a web page of any kind, with excerpts; the first excerpt
+  is the hit's summary. A status other than 200 (a rejected key and exhausted credit are named),
+  a reply that is not the documented JSON or a result without an http(s) address is a
+  `ProviderError`. Parallel bills each request itself (about $0.005 in `advanced` mode); the
+  cost ledger has no rate for it, so the request is named in the provider's `detail` and not
+  priced. The finder only has this provider when `$PARALLEL_API_KEY` is set
+  (`teacher.config.parallel_api_key_from_env`).
 
 Semantic Scholar is deliberately not a provider (the owner ruled it out).
 """
@@ -96,7 +108,11 @@ def check_web_url(url: str) -> str:
 # -- web search through Claude ----------------------------------------------------------------
 
 WEB_PROVIDER = "web"
-WEB_SEARCH_TOOL_TYPE = "web_search_20260209"
+# The basic search tool on purpose: its results go straight into the model's context. The newer
+# `web_search_20260209` runs the searches inside code execution, where a failed or repeated
+# script uses up `max_uses`; the model then sees only "limit exceeded" and submits nothing
+# (seen on 2026-11-28: most concepts of an exploration came back with no web sources).
+WEB_SEARCH_TOOL_TYPE = "web_search_20250305"
 SUBMIT_TOOL = "submit_sources"
 MAX_SEARCHES = 5
 MAX_WEB_RESULTS = 10
@@ -524,15 +540,189 @@ class ArxivProvider:
         return ProviderOutput(hits=tuple(hits[: self.max_results]), detail=f"arXiv: {search_query}")
 
 
+# -- Parallel ---------------------------------------------------------------------------------
+
+PARALLEL_PROVIDER = "parallel"
+PARALLEL_API = "https://api.parallel.ai/v1/search"
+PARALLEL_MODE = "advanced"
+PARALLEL_MODES = ("turbo", "fast", "basic", "advanced")
+PARALLEL_MAX_RESULTS = 8
+PARALLEL_MAX_QUERIES = 3
+PARALLEL_TIMEOUT = 60.0
+PARALLEL_MAX_BYTES = 5_000_000
+PARALLEL_SUMMARY_CHARS = 600
+PARALLEL_OBJECTIVE = (
+    "Find sources that teach this topic well to this reader: tutorials, lecture notes, "
+    "textbook chapters, course pages, documentation and clear explanatory articles, as well as "
+    "papers. Prefer pages that explain the topic itself and can be read in full without a "
+    "login or a paywall.\n\n{query}"
+)
+
+
+def _parallel_error_message(response: Any) -> str:
+    """What Parallel's error body says, in one line ("" when it says nothing readable)."""
+    try:
+        error = response.json().get("error")
+        message = error.get("message") if isinstance(error, dict) else None
+    except (ValueError, AttributeError):
+        return ""
+    return _one_line(message) if isinstance(message, str) and message.strip() else ""
+
+
+def parse_parallel_results(payload: Any, *, provider: str = PARALLEL_PROVIDER) -> list[ProviderHit]:
+    """The results of a Search API reply as hits, in the reply's order (most relevant first).
+    ValueError for a reply that is not the documented shape."""
+    results = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(results, list):
+        raise ValueError("Parallel's reply has no list of results")
+    hits: list[ProviderHit] = []
+    for rank, result in enumerate(results, start=1):
+        if not isinstance(result, dict) or not isinstance(result.get("url"), str):
+            raise ValueError(f"Parallel result {rank} has no address")
+        try:
+            url = check_web_url(result["url"])
+        except ValueError as exc:
+            raise ValueError(f"Parallel result {rank}: {exc}") from exc
+        title = result.get("title")
+        excerpts = result.get("excerpts")
+        if title is not None and not isinstance(title, str):
+            raise ValueError(f"Parallel result {rank} has a title that is not text")
+        if excerpts is not None and not (
+            isinstance(excerpts, list) and all(isinstance(e, str) for e in excerpts)
+        ):
+            raise ValueError(f"Parallel result {rank} has excerpts that are not a list of text")
+        summary = " ".join(excerpts[0].split()) if excerpts else None
+        if summary and len(summary) > PARALLEL_SUMMARY_CHARS:
+            summary = summary[: PARALLEL_SUMMARY_CHARS - 1].rsplit(" ", 1)[0] + " …"
+        published = result.get("publish_date")
+        year = int(published[:4]) if isinstance(published, str) and re.match(r"^\d{4}", published) else None
+        hits.append(
+            ProviderHit(
+                provider=provider,
+                rank=rank,
+                url=url,
+                title=" ".join(title.split()) if title and title.strip() else url,
+                reason=f"Parallel search result {rank} of {len(results)}",
+                year=year,
+                summary=summary or None,
+                arxiv_id=arxiv_from_url(url),
+            )
+        )
+    return hits
+
+
+class ParallelProvider:
+    """Web pages from Parallel's Search API (see the module docstring). `api_key` is the
+    Parallel key (never logged or put in an error). `client` may be any
+    `httpx2.Client`-compatible object (tests pass one with a `MockTransport`); by default one
+    is created per search."""
+
+    name = PARALLEL_PROVIDER
+
+    def __init__(
+        self,
+        api_key: str,
+        client: Any = None,
+        *,
+        mode: str = PARALLEL_MODE,
+        max_results: int = PARALLEL_MAX_RESULTS,
+        timeout: float = PARALLEL_TIMEOUT,
+    ) -> None:
+        if not isinstance(api_key, str) or not api_key.strip():
+            raise ValueError("a ParallelProvider needs an API key")
+        if mode not in PARALLEL_MODES:
+            raise ValueError(f"unknown Parallel mode {mode!r}; choose one of: {', '.join(PARALLEL_MODES)}")
+        if max_results < 1:
+            raise ValueError("max_results must be at least 1")
+        self._api_key = api_key.strip()
+        self._client = client
+        self.mode = mode
+        self.max_results = max_results
+        self.timeout = timeout
+
+    def body(self, query: DiscoveryQuery) -> dict[str, Any]:
+        """The JSON body of the search request."""
+        return {
+            "objective": PARALLEL_OBJECTIVE.format(query=query.describe()),
+            "search_queries": list(query.terms[:PARALLEL_MAX_QUERIES]),
+            "mode": self.mode,
+            "advanced_settings": {"max_results": self.max_results},
+        }
+
+    def _post(self, client: Any, body: dict[str, Any]) -> Any:
+        try:
+            response = client.post(
+                PARALLEL_API,
+                json=body,
+                headers={"x-api-key": self._api_key, "User-Agent": USER_AGENT},
+                timeout=self.timeout,
+            )
+        except httpx2.TimeoutException as exc:
+            raise _provider_error(
+                self.name, f"Parallel did not answer within {self.timeout:g} seconds"
+            ) from exc
+        except httpx2.HTTPError as exc:
+            raise _provider_error(
+                self.name, f"Parallel could not be reached ({exc.__class__.__name__})"
+            ) from exc
+        status = response.status_code
+        if status != 200:
+            said = _parallel_error_message(response)
+            said = f": {said}" if said else ""
+            if status == 401:
+                reason = f"Parallel rejected the key (HTTP 401{said}). Check PARALLEL_API_KEY."
+            elif status == 402:
+                reason = f"the Parallel account is out of credit (HTTP 402{said})"
+            elif status == 429:
+                reason = f"Parallel's rate limit was reached (HTTP 429{said})"
+            else:
+                reason = f"Parallel answered with HTTP {status}{said}"
+            raise _provider_error(self.name, reason)
+        if len(response.content) > PARALLEL_MAX_BYTES:
+            raise _provider_error(self.name, f"Parallel's reply is larger than {PARALLEL_MAX_BYTES} bytes")
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise _provider_error(self.name, "Parallel's reply is not valid JSON") from exc
+
+    def search(self, query: DiscoveryQuery) -> ProviderOutput:
+        body = self.body(query)
+        if self._client is not None:
+            payload = self._post(self._client, body)
+        else:
+            with httpx2.Client() as client:
+                payload = self._post(client, body)
+        try:
+            hits = parse_parallel_results(payload, provider=self.name)
+        except ValueError as exc:
+            raise _provider_error(self.name, str(exc)) from exc
+        warnings = tuple(
+            f"Parallel warned: {_one_line(w['message'])}"
+            for w in (payload.get("warnings") or ())
+            if isinstance(w, dict) and isinstance(w.get("message"), str)
+        )
+        return ProviderOutput(
+            hits=tuple(hits[: self.max_results]),
+            warnings=warnings,
+            detail=(
+                f"1 Parallel search ({self.mode} mode, {len(body['search_queries'])} "
+                "query(ies)); billed by Parallel, not priced here"
+            ),
+        )
+
+
 __all__ = [
     "ARXIV_API",
     "ARXIV_PROVIDER",
     "MAX_SEARCHES",
+    "PARALLEL_API",
+    "PARALLEL_PROVIDER",
     "SUBMIT_TOOL",
     "WEB_PROVIDER",
     "WEB_SEARCH_TOOL_TYPE",
     "WEB_SYSTEM_PROMPT",
     "ArxivProvider",
+    "ParallelProvider",
     "ProviderOutput",
     "SourceProvider",
     "WebSearchProvider",
@@ -540,6 +730,7 @@ __all__ = [
     "arxiv_search_query",
     "check_web_url",
     "parse_arxiv_feed",
+    "parse_parallel_results",
     "parse_submission",
     "search_errors",
 ]

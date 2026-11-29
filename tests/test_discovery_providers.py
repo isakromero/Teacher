@@ -17,10 +17,13 @@ from teacher.discovery.providers import (
     SUBMIT_TOOL,
     WEB_SEARCH_TOOL_TYPE,
     WEB_SYSTEM_PROMPT,
+    PARALLEL_API,
     ArxivProvider,
+    ParallelProvider,
     WebSearchProvider,
     arxiv_search_query,
     parse_arxiv_feed,
+    parse_parallel_results,
 )
 from tests.discovery_fakes import paused_reply, web_reply
 
@@ -287,3 +290,93 @@ def test_arxiv_requests_are_spaced_out() -> None:
     now[0] += 1.0
     provider.search(QUERY)
     assert slept and slept[-1] == pytest.approx(2.0)
+
+
+# -- Parallel ---------------------------------------------------------------------------------
+
+PARALLEL_REPLY = {
+    "search_id": "search_1",
+    "session_id": "s",
+    "results": [
+        {
+            "url": "https://example.edu/notes/dh.html",
+            "title": "  Lecture notes:\n Diffie-Hellman ",
+            "publish_date": "2023-04-01",
+            "excerpts": ["Alice and Bob   agree on a key.", "second"],
+        },
+        {"url": "https://arxiv.org/abs/1706.03762", "title": None, "publish_date": None, "excerpts": []},
+    ],
+    "warnings": [{"type": "warning", "message": "location ignored", "detail": None}],
+    "usage": [{"name": "sku_search", "count": 1}],
+}
+
+
+def _parallel(handler: Any, **kw: Any) -> ParallelProvider:
+    return ParallelProvider(
+        "secret-key", httpx2.Client(transport=httpx2.MockTransport(handler)), **kw
+    )
+
+
+def test_parallel_provider_posts_the_search_and_returns_its_hits() -> None:
+    import json
+
+    seen: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        seen.append(request)
+        return httpx2.Response(200, json=PARALLEL_REPLY)
+
+    out = _parallel(handler, max_results=5).search(QUERY)
+    (request,) = seen
+    assert request.method == "POST" and str(request.url) == PARALLEL_API
+    assert request.headers["x-api-key"] == "secret-key"
+    body = json.loads(request.content)
+    assert body["search_queries"] == ["Diffie-Hellman key exchange", "DH"]
+    assert body["mode"] == "advanced"
+    assert body["advanced_settings"] == {"max_results": 5}
+    assert "Topic: Diffie-Hellman key exchange" in body["objective"]
+    assert set(body) == {"objective", "search_queries", "mode", "advanced_settings"}
+    first, second = out.hits
+    assert (first.provider, first.rank, first.url) == ("parallel", 1, "https://example.edu/notes/dh.html")
+    assert first.title == "Lecture notes: Diffie-Hellman"
+    assert first.summary == "Alice and Bob agree on a key." and first.year == 2023
+    assert second.title == second.url and second.summary is None
+    assert second.arxiv_id == "1706.03762"
+    assert out.calls == ()
+    assert out.warnings == ("Parallel warned: location ignored",)
+    assert "advanced mode" in out.detail and "not priced" in out.detail
+
+
+@pytest.mark.parametrize(
+    ("handler", "message"),
+    [
+        (
+            lambda r: httpx2.Response(401, json={"type": "error", "error": {"message": "bad key"}}),
+            "rejected the key .HTTP 401: bad key.. Check PARALLEL_API_KEY",
+        ),
+        (lambda r: httpx2.Response(402, json={"error": {"message": "no credit"}}), "out of credit"),
+        (lambda r: httpx2.Response(429, content=b"slow down"), "rate limit"),
+        (lambda r: httpx2.Response(503, content=b"busy"), "HTTP 503"),
+        (lambda r: httpx2.Response(200, content=b"<html>"), "not valid JSON"),
+        (lambda r: httpx2.Response(200, json={"results": None}), "no list of results"),
+        (lambda r: httpx2.Response(200, json={"results": [{"title": "x"}]}), "result 1 has no address"),
+        (
+            lambda r: httpx2.Response(200, json={"results": [{"url": "ftp://x/y", "excerpts": []}]}),
+            "not an http",
+        ),
+        (lambda r: (_ for _ in ()).throw(httpx2.ConnectError("refused", request=r)), "could not be reached"),
+        (lambda r: (_ for _ in ()).throw(httpx2.ReadTimeout("slow", request=r)), "did not answer"),
+    ],
+)
+def test_parallel_failures_are_provider_errors(handler: Any, message: str) -> None:
+    with pytest.raises(ProviderError, match=message) as caught:
+        _parallel(handler).search(QUERY)
+    assert "secret-key" not in str(caught.value)
+
+
+def test_parallel_provider_checks_its_settings() -> None:
+    with pytest.raises(ValueError, match="needs an API key"):
+        ParallelProvider(" ")
+    with pytest.raises(ValueError, match="unknown Parallel mode"):
+        ParallelProvider("k", mode="agentic")
+    assert parse_parallel_results({"results": []}) == []

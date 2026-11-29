@@ -14,6 +14,7 @@ import pytest
 from teacher.exploration import ExplorationOutputError, ExplorationUnavailableError
 from teacher.exploration.common import MAX_CONCEPTS, check_prompt
 from teacher.exploration.planner import (
+    BRIEF_ATTEMPTS,
     OUTLINE_ATTEMPTS,
     PLANNER_SYSTEM_PROMPT,
     Brief,
@@ -214,7 +215,34 @@ def test_an_unusable_brief_reply_is_an_error_not_a_template(fake_anthropic: Any)
         (brief_reply(fake_anthropic, in_scope=[]), "0 in_scope item(s)"),
     ]:
         with pytest.raises(ExplorationOutputError, match=re.escape(expected)):
-            Planner(fake_anthropic(reply)).brief("DH", "intro", [])
+            Planner(fake_anthropic(*[reply] * BRIEF_ATTEMPTS)).brief("DH", "intro", [])
+
+
+def test_a_rejected_brief_is_shown_back_to_be_corrected(fake_anthropic: Any) -> None:
+    bad = brief_reply(fake_anthropic, in_scope=[f"part {n}" for n in range(9)])
+    fake = fake_anthropic(bad, brief_reply(fake_anthropic))
+    brief = Planner(fake).brief("DH", "intro", [])
+    assert len(fake.calls) == 2
+    first, shown, again = fake.calls[1]["messages"]
+    assert first == fake.calls[0]["messages"][0]
+    assert shown["role"] == "assistant" and '"in_scope"' in shown["content"][0]["text"]
+    text = again["content"][0]["text"]
+    assert "9 in_scope item(s); between 1 and 8 are allowed" in text
+    assert "Reply again with the complete brief" in text
+    (note,) = brief.notes
+    assert note.startswith("1 brief(s) were rejected before this one (1) the brief lists 9 in_scope")
+    assert "attempt 2 passed every check" in note
+    assert "notes" not in brief.to_dict()
+    assert "More than 8 is rejected" in fake.calls[0]["messages"][0]["content"][0]["text"]
+
+
+def test_a_brief_rejected_every_time_is_the_error(fake_anthropic: Any) -> None:
+    bad = brief_reply(fake_anthropic, in_scope=[f"part {n}" for n in range(9)])
+    fake = fake_anthropic(bad, bad, bad)
+    with pytest.raises(ExplorationOutputError) as info:
+        Planner(fake).brief("DH", "intro", [])
+    assert len(fake.calls) == BRIEF_ATTEMPTS == 3
+    assert "(attempt 3 of 3; the earlier briefs were rejected too: 1) " in str(info.value)
 
 
 def test_a_rejected_outline_is_shown_back_to_be_corrected(fake_anthropic: Any) -> None:

@@ -242,6 +242,35 @@ def _model_from_env(name: str, default: str) -> str:
     return value.strip()
 
 
+# -- Parallel's Search API ----------------------------------------------------------------
+
+ENV_PARALLEL_API_KEY = "PARALLEL_API_KEY"
+
+
+def parallel_api_key_from_env() -> str | None:
+    """`$PARALLEL_API_KEY`: the key of Parallel's Search API, a provider of source discovery
+    (`teacher.discovery.providers.ParallelProvider`). The one place the variable is read. None
+    when it is not set (discovery then runs without that provider); a variable that is set but
+    blank is an error rather than being treated as unset."""
+    value = os.environ.get(ENV_PARALLEL_API_KEY)
+    if value is None:
+        return None
+    if not value.strip():
+        raise ValueError(
+            f"${ENV_PARALLEL_API_KEY} is set but empty; put the key after "
+            f"{ENV_PARALLEL_API_KEY}= in .env and restart the server, or remove the line"
+        )
+    key = value.strip()
+    if not all(33 <= ord(ch) <= 126 for ch in key):
+        raise ValueError(
+            f"${ENV_PARALLEL_API_KEY} contains a space, a control character or a non-ASCII "
+            "character, so it is not the key as Parallel issued it (a key pressed while "
+            f"pasting can leave one behind); replace the {ENV_PARALLEL_API_KEY}= line in .env "
+            "and restart the server"
+        )
+    return key
+
+
 # -- the YouTube Data API -----------------------------------------------------------------
 
 ENV_YOUTUBE_API_KEY = "YOUTUBE_API_KEY"

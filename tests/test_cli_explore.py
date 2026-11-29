@@ -63,7 +63,7 @@ def test_explore_json(replies: list[Any], capsys: pytest.CaptureFixture[str]) ->
 
 def test_a_failed_run_gives_status_1(replies: list[Any], fake_anthropic: Any,
                                      capsys: pytest.CaptureFixture[str]) -> None:  # fmt: skip
-    replies[:] = [fake_anthropic.reply(text="x", stop_reason="refusal", model="claude-sonnet-5-5")]
+    replies[:] = [fake_anthropic.reply(text="x", stop_reason="refusal", model="claude-sonnet-5-5")] * 3
     assert cli.main(["explore", "Diffie-Hellman"]) == 1
     captured = capsys.readouterr()
     assert "error: The exploration failed: Claude declined the brief step" in captured.err

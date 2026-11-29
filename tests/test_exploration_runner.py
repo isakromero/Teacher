@@ -173,16 +173,18 @@ def test_every_model_call_of_a_run_is_in_the_ledger_with_the_exploration(
 def test_a_refused_brief_fails_the_run_with_the_error(
     settings: Settings, embedder: Any, fake_anthropic: Any
 ) -> None:
-    client = fake_anthropic(fake_anthropic.reply(text="x", stop_reason="refusal", model="claude-sonnet-5-5"))
+    refusal = fake_anthropic.reply(text="x", stop_reason="refusal", model="claude-sonnet-5-5")
+    client = fake_anthropic(refusal, refusal, refusal)  # asked again, refused every time
     the_explorer = explorer(client, embedder, finder({})[0])
     exploration_id = start(settings, the_explorer)
     run_exploration(settings, exploration_id, the_explorer)
     data = detail(settings, exploration_id)
     assert data["status"] == "failed" and data["finished_at"] is not None
     assert data["error"].startswith("The exploration failed: Claude declined the brief step")
+    assert "(attempt 3 of 3; the earlier briefs were rejected too: 1) " in data["error"]
     assert [(s["name"], s["status"], s["error"]) for s in data["stages"]] == [("brief", "failed", data["error"])]
     assert data["steps"] == [] and data["brief"] is None and data["editable"] is False
-    assert data["cost"]["calls"] == 1  # the refused call is in the ledger
+    assert data["cost"]["calls"] == 3  # the refused calls are in the ledger
 
 
 def test_an_outline_rejected_every_time_fails_the_run(

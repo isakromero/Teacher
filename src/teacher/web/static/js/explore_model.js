@@ -201,7 +201,7 @@ export function candidateView(c, conceptKey, namesByKey = {}) {
       : null,
     fits: Boolean(c.fits),
     followUp: c.attempt === 2,
-    foundBy: (c.found_by || []).map((f) => `${f.provider === "web" ? "Web search" : f.provider === "arxiv" ? "arXiv" : f.provider}: ${f.reason}`),
+    foundBy: (c.found_by || []).map((f) => `${f.provider === "web" ? "Web search" : f.provider === "parallel" ? "Parallel search" : f.provider === "arxiv" ? "arXiv" : f.provider}: ${f.reason}`),
     library: (c.library || []).map((m) => ({ slug: m.slug, title: m.title })),
     alsoFor: others,
     decision: c.decision,

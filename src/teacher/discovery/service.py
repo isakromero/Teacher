@@ -497,15 +497,25 @@ def build_source_finder(
     fetcher: Any = None,
     client: Any = None,
     arxiv_client: Any = None,
+    parallel_api_key: str | None = None,
+    parallel_client: Any = None,
 ) -> SourceFinder:
     """The default finder (see the module docstring). `client` is the Anthropic client of both
     model calls (default: created on first use); `fetcher` the probe's fetcher (default: a
-    `UrlFetcher` with `PROBE_FETCH_TIMEOUT`); `arxiv_client` arXiv's HTTP client."""
-    from teacher.discovery.providers import ArxivProvider, WebSearchProvider
+    `UrlFetcher` with `PROBE_FETCH_TIMEOUT`); `arxiv_client` arXiv's HTTP client. Parallel's Search
+    API is a provider too when a key is given (`parallel_api_key`, default `$PARALLEL_API_KEY`;
+    `parallel_client` its HTTP client); without one the finder has web search and arXiv only."""
+    from teacher.config import parallel_api_key_from_env
+    from teacher.discovery.providers import ArxivProvider, ParallelProvider, WebSearchProvider
     from teacher.url_sources import UrlFetcher
 
+    providers: list[Any] = [WebSearchProvider(client, model=models.generation)]
+    key = parallel_api_key if parallel_api_key is not None else parallel_api_key_from_env()
+    if key is not None:
+        providers.append(ParallelProvider(key, parallel_client))
+    providers.append(ArxivProvider(arxiv_client))
     return SourceFinder(
-        [WebSearchProvider(client, model=models.generation), ArxivProvider(arxiv_client)],
+        providers,
         fetcher=fetcher if fetcher is not None else UrlFetcher(timeout=PROBE_FETCH_TIMEOUT),
         triager=Triager(client, model=models.metadata),
     )

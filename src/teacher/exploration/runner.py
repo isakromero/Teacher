@@ -217,6 +217,8 @@ def _stages(run: _Run, explorer: Explorer) -> None:
         brief: Brief = explorer.planner.brief(prompt, level, studied)
         with run.edit() as (manager, row):
             manager.store_brief(row, {**brief.to_dict(), "studied": [s.to_dict() for s in studied]})
+            for note in brief.notes:
+                manager.add_note(row, note)
 
     with run.stage("outline"):
         outline = explorer.planner.outline(brief)

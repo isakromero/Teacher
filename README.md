@@ -141,6 +141,7 @@ All configuration is through environment variables.
 |---|---|---|
 | `ANTHROPIC_API_KEY` | Claude calls | none (required) |
 | `OPENAI_API_KEY` | Embeddings | none |
+| `PARALLEL_API_KEY` | Parallel Search API key: adds Parallel's web search as a provider of source discovery and topic exploration (`src/teacher/discovery/providers.py`). Parallel bills each search itself; it is not in the cost ledger. Set but blank is an error | none (discovery then uses Claude's web search and arXiv only) |
 | `YOUTUBE_API_KEY` | YouTube Data API v3 key: a video's title, channel, date and description when a YouTube video is added (`src/teacher/youtube_sources.py`). Set but blank is an error | none (required only for YouTube videos) |
 | `TEACHER_HOME` | Where the data folders (and the SQLite file) live | current directory |
 | `TEACHER_DB` | The database: `supabase` (production) or `sqlite` (the local file `teacher.db`). `teacher --db ...` overrides it for one command. Set but blank, or any other value, is an error | `supabase` |

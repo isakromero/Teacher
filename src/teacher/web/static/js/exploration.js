@@ -237,7 +237,9 @@ function renderEnrich(view) {
   }
   enrichSection.hidden = false;
   const e = view.enrichment;
-  enrichButton.disabled = !view.canEnrich || busy;
+  // Not `|| busy`: an edit renders its reply while it is still busy, and nothing renders again
+  // afterwards, so the button would stay disabled after every tick.
+  enrichButton.disabled = !view.canEnrich;
   enrichButton.textContent = e && e.status === "completed" ? "Enrich again..." : "Enrich...";
   if (!e) {
     setChildren(enrichStatus);
@@ -259,6 +261,7 @@ function closePreview() {
 }
 
 async function showPreview() {
+  if (busy) return; // an edit is being saved: its reply closes the preview anyway
   setError(enrichError, null);
   let p;
   try {

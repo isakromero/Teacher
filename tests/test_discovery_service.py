@@ -236,7 +236,25 @@ def test_queries_validate_and_a_concept_gives_its_names(settings: Settings) -> N
     }  # fmt: skip
 
 
-def test_the_default_finder_has_the_web_and_arxiv_providers() -> None:
+def test_the_default_finder_has_parallel_when_its_key_is_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    from teacher.discovery.providers import ParallelProvider
+
+    models = ModelSettings(generation="claude-sonnet-5-5", metadata="claude-haiku-5-5")
+    monkeypatch.setenv("PARALLEL_API_KEY", "test-key")
+    web, parallel, arxiv = build_source_finder(models).providers
+    assert isinstance(web, WebSearchProvider) and isinstance(arxiv, ArxivProvider)
+    assert isinstance(parallel, ParallelProvider) and parallel.mode == "advanced"
+    monkeypatch.setenv("PARALLEL_API_KEY", "  ")
+    with pytest.raises(ValueError, match="set but empty"):
+        build_source_finder(models)
+    monkeypatch.setenv("PARALLEL_API_KEY", "\x1b[Dtest-key")
+    with pytest.raises(ValueError, match="control character") as caught:
+        build_source_finder(models)
+    assert "test-key" not in str(caught.value)
+
+
+def test_the_default_finder_has_the_web_and_arxiv_providers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PARALLEL_API_KEY", raising=False)
     built = build_source_finder(ModelSettings(generation="claude-sonnet-5-5", metadata="claude-haiku-5-5"))
     web, arxiv = built.providers
     assert isinstance(web, WebSearchProvider) and web.model == "claude-sonnet-5-5"

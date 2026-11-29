@@ -7,7 +7,8 @@ Brief (`Planner.brief`). The reader's topic and level, and what Teacher knows ab
 a summary, what is in scope and what is out, what the level means for this topic, and what the
 plan may take as known (`Brief`). The reply is checked by `check_brief`: every item non-blank,
 on one line and within its length, and within its count. A reply that breaks a rule, does not
-parse, was refused or cut off is an `ExplorationOutputError`; there is no template brief.
+parse, was refused or cut off is asked for again like the outline (below), up to `BRIEF_ATTEMPTS`
+calls, and then is an `ExplorationOutputError`; there is no template brief.
 
 Outline (`Planner.outline`), in the spirit of Stanford STORM's outline step: the model first
 poses questions about the topic from a few perspectives (2 to `MAX_PERSPECTIVES`, each with 1
@@ -33,8 +34,8 @@ prompt says so), with `<` escaped so nothing can close a tag; the calls have no 
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -112,14 +113,16 @@ Write the brief for this topic:
 - summary: two to four sentences on what studying this topic will cover for this reader, and \
 to what end.
 - in_scope: 1 to {max_items} short items, one line each: the parts of the topic the plan covers.
+  More than {max_items} is rejected: merge related parts into one item.
 - out_of_scope: 0 to {max_items} short items, one line each: neighbouring material the plan \
 deliberately leaves out (too advanced for the level, another field, a tangent), so the outline \
-stays focused.
+stays focused. More than {max_items} is rejected.
 - level_note: one sentence on what the reader's level means for this topic: where to start and \
 how deep to go.
 - assumed_known: 0 to {max_assumed} short items, one line each: what the plan may take as \
 known, from the level and from the concepts above that the reader is in good standing on. \
-Never list a concept the reader is weak on: that one still needs teaching.
+Never list a concept the reader is weak on: that one still needs teaching. More than \
+{max_assumed} is rejected.
 
 Read the topic as the reader most plausibly means it, and keep the scope to what about \
 {max_concepts} concepts can cover.\
@@ -167,10 +170,12 @@ the concept's name or one of its aliases.
 RETRY_INSTRUCTIONS = """\
 The application rejected that reply. It said: {rejected}
 
-Reply again with the complete outline: keep what was valid, correct what was rejected, and obey \
+Reply again with the complete {what}: keep what was valid, correct what was rejected, and obey \
 every rule above."""
 
-#: How many times the outline is asked for at most (the first call and the corrections).
+#: How many times the brief or the outline is asked for at most (the first call and the
+#: corrections).
+BRIEF_ATTEMPTS = 3
 OUTLINE_ATTEMPTS = 3
 
 
@@ -254,6 +259,9 @@ class Brief:
     out_of_scope: tuple[str, ...]
     level_note: str
     assumed_known: tuple[str, ...]
+    #: What the run should record about how the brief was reached (rejected replies); not stored
+    #: with the brief.
+    notes: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -629,35 +637,63 @@ class Planner:
         )  # fmt: skip
 
     def brief(self, topic: str, level: str, studied: Sequence[StudiedConcept]) -> Brief:
-        """One call; the checked brief or an ExplorationError."""
-        message = self._call(BRIEF_STEP, self.brief_request(topic, level, studied))
-        wire = self._parse(BRIEF_STEP, message, WireBrief, BRIEF_MAX_TOKENS)
-        return check_brief(wire, topic=topic, level=level)
+        """Up to `BRIEF_ATTEMPTS` calls (see `_corrected`); the checked brief (with a note when
+        it took more than one call) or an ExplorationError."""
+        brief, notes = self._corrected(
+            BRIEF_STEP,
+            self.brief_request(topic, level, studied),
+            WireBrief,
+            BRIEF_MAX_TOKENS,
+            lambda wire: check_brief(wire, topic=topic, level=level),
+            BRIEF_ATTEMPTS,
+        )
+        return replace(brief, notes=notes)
 
     def outline(self, brief: Brief) -> DraftOutline:
-        """Up to `OUTLINE_ATTEMPTS` calls: a rejected reply is shown back to the model with the
-        reason, to be corrected. The checked outline (with a note when it took more than one
-        call) or an ExplorationError."""
-        request = self.outline_request(brief)
+        """Up to `OUTLINE_ATTEMPTS` calls (see `_corrected`). The checked outline (with a note
+        when it took more than one call) or an ExplorationError."""
+        outline, notes = self._corrected(
+            OUTLINE_STEP,
+            self.outline_request(brief),
+            WireOutline,
+            OUTLINE_MAX_TOKENS,
+            check_outline,
+            OUTLINE_ATTEMPTS,
+        )
+        return DraftOutline(outline.perspectives, outline.steps, outline.concepts, notes)
+
+    def _corrected(
+        self,
+        step: str,
+        request: dict[str, Any],
+        model: type[BaseModel],
+        max_tokens: int,
+        check: Callable[[Any], Any],
+        attempts: int,
+    ) -> tuple[Any, tuple[str, ...]]:
+        """Ask for `step` up to `attempts` times: a rejected reply is shown back to the model
+        with the reason, to be corrected. The checked result and the notes on what was rejected
+        on the way (none when the first reply passed), or the last rejection as the error,
+        naming the earlier ones."""
         first_turn = request["messages"][0]
         rejections: list[str] = []
-        for attempt in range(1, OUTLINE_ATTEMPTS + 1):
-            message = self._call(OUTLINE_STEP, request)
+        for attempt in range(1, attempts + 1):
+            message = self._call(step, request)
             try:
-                wire = self._parse(OUTLINE_STEP, message, WireOutline, OUTLINE_MAX_TOKENS)
-                outline = check_outline(wire)
+                result = check(self._parse(step, message, model, max_tokens))
             except ExplorationOutputError as exc:
                 rejected = _reason(exc)
-                if attempt == OUTLINE_ATTEMPTS:
+                if attempt == attempts:
                     if not rejections:
                         raise
                     earlier = "; ".join(f"{n}) {r}" for n, r in enumerate(rejections, start=1))
                     raise output_error(
-                        f"{rejected} (attempt {attempt} of {OUTLINE_ATTEMPTS}; the earlier "
-                        f"outlines were rejected too: {earlier})"
+                        f"{rejected} (attempt {attempt} of {attempts}; the earlier "
+                        f"{step}s were rejected too: {earlier})"
                     ) from exc
                 rejections.append(rejected)
-                again = {"type": "text", "text": RETRY_INSTRUCTIONS.format(rejected=rejected)}
+                text = RETRY_INSTRUCTIONS.format(rejected=rejected, what=step)
+                again = {"type": "text", "text": text}
                 reply = _reply_text(message)
                 if reply:
                     messages = [
@@ -670,13 +706,13 @@ class Planner:
                 request = {**request, "messages": messages}
                 continue
             if not rejections:
-                return outline
+                return result, ()
             listed = "; ".join(f"{n}) {r}" for n, r in enumerate(rejections, start=1))
             note = (
-                f"{len(rejections)} outline(s) were rejected before this one ({listed}); "
+                f"{len(rejections)} {step}(s) were rejected before this one ({listed}); "
                 f"attempt {attempt} passed every check."
             )
-            return DraftOutline(outline.perspectives, outline.steps, outline.concepts, (note,))
+            return result, (note,)
         raise AssertionError("unreachable")  # pragma: no cover
 
 

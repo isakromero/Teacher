@@ -3,7 +3,7 @@
 // (teacher.discovery.DiscoveryResult.to_dict()) into what the page shows. A reply that is not
 // shaped as expected throws: the page shows that error instead of a partial list.
 
-export const PROVIDER_LABELS = { web: "Web search", arxiv: "arXiv" };
+export const PROVIDER_LABELS = { web: "Web search", parallel: "Parallel search", arxiv: "arXiv" };
 
 // The probe's verdicts (teacher.discovery.probe and teacher.url_sources' reasons): label, tone.
 export const VERDICTS = {

@@ -35,6 +35,7 @@ from teacher.discovery.common import (
 from teacher.discovery.probe import Probe
 from teacher.discovery.providers import (
     ArxivProvider,
+    ParallelProvider,
     ProviderOutput,
     SourceProvider,
     WebSearchProvider,
@@ -74,6 +75,7 @@ __all__ = [
     "ProviderError",
     "ProviderHit",
     "ProviderOutput",
+    "ParallelProvider",
     "ProviderStatus",
     "SourceFinder",
     "SourceProvider",
